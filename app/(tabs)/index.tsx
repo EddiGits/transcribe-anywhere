@@ -1,278 +1,468 @@
-import { Image } from "expo-image";
-import { useRouter, Link } from "expo-router";
-import * as WebBrowser from "expo-web-browser";
-import { useEffect, useState } from "react";
-import { ActivityIndicator, Platform, Pressable, StyleSheet } from "react-native";
+import { useState, useCallback, useEffect, useRef } from "react";
+import {
+  View,
+  Text,
+  StyleSheet,
+  Pressable,
+  ScrollView,
+  Alert,
+  ActivityIndicator,
+} from "react-native";
+import * as Clipboard from "expo-clipboard";
+import * as Haptics from "expo-haptics";
+import { useRouter } from "expo-router";
 
-import { HelloWave } from "@/components/hello-wave";
-import ParallaxScrollView from "@/components/parallax-scroll-view";
-import { ThemedText } from "@/components/themed-text";
 import { ThemedView } from "@/components/themed-view";
-import { getLoginUrl } from "@/constants/oauth";
-import { useAuth } from "@/hooks/use-auth";
+import { ThemedText } from "@/components/themed-text";
+import { useColorScheme } from "@/hooks/use-color-scheme";
+import { useSettings } from "@/hooks/use-settings";
+import { useHistory, formatTimestamp } from "@/hooks/use-history";
+import { useRecording, formatDuration } from "@/hooks/use-recording";
+import { setOnNotificationRecord } from "@/hooks/use-overlay";
+import { transcribeAudio } from "@/lib/whisper-api";
+import { improveText } from "@/lib/text-improvement";
+import { Colors } from "@/constants/theme";
+
+type TranscriptionState = "idle" | "recording" | "transcribing" | "done";
 
 export default function HomeScreen() {
-  const { user, loading, isAuthenticated, logout } = useAuth();
-  const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const colorScheme = useColorScheme();
   const router = useRouter();
+  const { settings, hasApiKey } = useSettings();
+  const { recentHistory, addRecord } = useHistory();
+  const recording = useRecording(settings.audioQuality);
 
-  useEffect(() => {
-    console.log("[HomeScreen] Auth state:", {
-      hasUser: !!user,
-      loading,
-      isAuthenticated,
-      user: user ? { id: user.id, openId: user.openId, name: user.name, email: user.email } : null,
-    });
-  }, [user, loading, isAuthenticated]);
+  const [transcriptionState, setTranscriptionState] =
+    useState<TranscriptionState>("idle");
+  const [currentText, setCurrentText] = useState("");
+  const [error, setError] = useState<string | null>(null);
 
-  const handleLogin = async () => {
+  // Keep track of callbacks for notification record
+  const handleRecordRef = useRef<(() => void) | null>(null);
+  const handleStopRef = useRef<(() => void) | null>(null);
+
+  const handleRecord = useCallback(async () => {
+    if (!hasApiKey && !settings.offlineMode) {
+      Alert.alert(
+        "API Key Required",
+        "Please add your OpenAI API key in Settings to use transcription.",
+        [
+          { text: "Cancel", style: "cancel" },
+          { text: "Go to Settings", onPress: () => router.push("/settings") },
+        ]
+      );
+      return;
+    }
+
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    setError(null);
+    setCurrentText("");
+
+    const success = await recording.startRecording();
+    if (success) {
+      setTranscriptionState("recording");
+    }
+  }, [hasApiKey, settings.offlineMode, recording, router]);
+
+  const handleStop = useCallback(async () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setTranscriptionState("transcribing");
+
+    const audioUri = await recording.stopRecording();
+
+    if (!audioUri) {
+      setError("Failed to save recording");
+      setTranscriptionState("idle");
+      return;
+    }
+
     try {
-      console.log("[Auth] Login button clicked");
-      setIsLoggingIn(true);
-      const loginUrl = getLoginUrl();
-      console.log("[Auth] Generated login URL:", loginUrl);
+      // Transcribe audio
+      const result = await transcribeAudio(audioUri, {
+        apiKey: settings.apiKey,
+        model: settings.model,
+      });
 
-      // On web, use direct redirect in same tab
-      // On mobile, use WebBrowser to open OAuth in a separate context
-      if (Platform.OS === "web") {
-        console.log("[Auth] Web platform: redirecting to OAuth in same tab...");
-        window.location.href = loginUrl;
+      if (result.error) {
+        setError(result.error);
+        setTranscriptionState("idle");
         return;
       }
 
-      // Mobile: Open OAuth URL in browser
-      // The OAuth server will redirect to our deep link (manusapp://oauth/callback?code=...&state=...)
-      console.log("[Auth] Opening OAuth URL in browser...");
-      const result = await WebBrowser.openAuthSessionAsync(
-        loginUrl,
-        undefined, // Deep link is already configured in getLoginUrl, so no need to specify here
-        {
-          preferEphemeralSession: false,
-          showInRecents: true,
-        },
-      );
+      let finalText = result.text;
 
-      console.log("[Auth] WebBrowser result:", result);
-      if (result.type === "cancel") {
-        console.log("[Auth] OAuth cancelled by user");
-      } else if (result.type === "dismiss") {
-        console.log("[Auth] OAuth dismissed");
-      } else if (result.type === "success" && result.url) {
-        console.log("[Auth] OAuth session successful, navigating to callback:", result.url);
-        // Extract code and state from the URL
-        try {
-          // Parse the URL - it might be exp:// or a regular URL
-          let url: URL;
-          if (result.url.startsWith("exp://") || result.url.startsWith("exps://")) {
-            // For exp:// URLs, we need to parse them differently
-            // Format: exp://192.168.31.156:8081/--/oauth/callback?code=...&state=...
-            const urlStr = result.url.replace(/^exp(s)?:\/\//, "http://");
-            url = new URL(urlStr);
-          } else {
-            url = new URL(result.url);
-          }
-
-          const code = url.searchParams.get("code");
-          const state = url.searchParams.get("state");
-          const error = url.searchParams.get("error");
-
-          console.log("[Auth] Extracted params from callback URL:", {
-            code: code?.substring(0, 20) + "...",
-            state: state?.substring(0, 20) + "...",
-            error,
-          });
-
-          if (error) {
-            console.error("[Auth] OAuth error in callback:", error);
-            return;
-          }
-
-          if (code && state) {
-            // Navigate to callback route with params
-            console.log("[Auth] Navigating to callback route with params...");
-            router.push({
-              pathname: "/oauth/callback" as any,
-              params: { code, state },
-            });
-          } else {
-            console.error("[Auth] Missing code or state in callback URL");
-          }
-        } catch (err) {
-          console.error("[Auth] Failed to parse callback URL:", err, result.url);
-          // Fallback: try parsing with regex
-          const codeMatch = result.url.match(/[?&]code=([^&]+)/);
-          const stateMatch = result.url.match(/[?&]state=([^&]+)/);
-
-          if (codeMatch && stateMatch) {
-            const code = decodeURIComponent(codeMatch[1]);
-            const state = decodeURIComponent(stateMatch[1]);
-            console.log("[Auth] Fallback: extracted params via regex, navigating...");
-            router.push({
-              pathname: "/oauth/callback" as any,
-              params: { code, state },
-            });
-          } else {
-            console.error("[Auth] Could not extract code/state from URL");
-          }
+      // Optionally improve text
+      if (settings.autoImprove && finalText) {
+        const improved = await improveText(finalText, {
+          apiKey: settings.apiKey,
+          prompt: settings.improvePrompt,
+        });
+        if (!improved.error && improved.text) {
+          finalText = improved.text;
         }
       }
-    } catch (error) {
-      console.error("[Auth] Login error:", error);
-    } finally {
-      setIsLoggingIn(false);
+
+      setCurrentText(finalText);
+      setTranscriptionState("done");
+
+      // Auto-copy to clipboard
+      if (settings.autoCopy && finalText) {
+        await Clipboard.setStringAsync(finalText);
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      }
+
+      // Save to history
+      await addRecord({
+        text: result.text,
+        improvedText: settings.autoImprove ? finalText : undefined,
+        audioUri,
+        duration: recording.duration,
+        model: settings.model,
+        isOffline: false,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Transcription failed");
+      setTranscriptionState("idle");
     }
-  };
+  }, [recording, settings, addRecord]);
+
+  const handleCancel = useCallback(() => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    recording.cancelRecording();
+    setTranscriptionState("idle");
+    setCurrentText("");
+  }, [recording]);
+
+  const handleCopy = useCallback(async () => {
+    if (currentText) {
+      await Clipboard.setStringAsync(currentText);
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      Alert.alert("Copied!", "Text copied to clipboard");
+    }
+  }, [currentText]);
+
+  const handleDone = useCallback(() => {
+    setTranscriptionState("idle");
+    setCurrentText("");
+  }, []);
+
+  const copyHistoryItem = useCallback(async (text: string) => {
+    await Clipboard.setStringAsync(text);
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    Alert.alert("Copied!", "Text copied to clipboard");
+  }, []);
+
+  // Update refs for notification callback
+  handleRecordRef.current = handleRecord;
+  handleStopRef.current = handleStop;
+
+  // Register notification record callback
+  useEffect(() => {
+    const handleNotificationRecord = () => {
+      // Toggle recording - start if idle, stop if recording
+      if (handleRecordRef.current) {
+        handleRecordRef.current();
+      }
+    };
+
+    setOnNotificationRecord(handleNotificationRecord);
+
+    return () => {
+      setOnNotificationRecord(null);
+    };
+  }, []);
+
+  const isDark = colorScheme === "dark";
+  const primaryColor = Colors[colorScheme ?? "light"].tint;
 
   return (
-    <ParallaxScrollView
-      headerBackgroundColor={{ light: "#A1CEDC", dark: "#1D3D47" }}
-      headerImage={
-        <Image
-          source={require("@/assets/images/partial-react-logo.png")}
-          style={styles.reactLogo}
-        />
-      }
-    >
-      <ThemedView style={styles.titleContainer}>
-        <ThemedText type="title">Welcome!</ThemedText>
-        <HelloWave />
-      </ThemedView>
-      <ThemedView style={styles.authContainer}>
-        {loading ? (
-          <ActivityIndicator />
-        ) : isAuthenticated && user ? (
-          <ThemedView style={styles.userInfo}>
-            <ThemedText type="subtitle">Logged in as</ThemedText>
-            <ThemedText type="defaultSemiBold">{user.name || user.email || user.openId}</ThemedText>
-            <Pressable onPress={logout} style={styles.logoutButton}>
-              <ThemedText style={styles.logoutText}>Logout</ThemedText>
-            </Pressable>
-          </ThemedView>
-        ) : (
-          <Pressable
-            onPress={handleLogin}
-            disabled={isLoggingIn}
-            style={[styles.loginButton, isLoggingIn && styles.loginButtonDisabled]}
-          >
-            {isLoggingIn ? (
-              <ActivityIndicator color="#fff" />
-            ) : (
-              <ThemedText style={styles.loginText}>Login</ThemedText>
-            )}
-          </Pressable>
-        )}
-      </ThemedView>
-      <ThemedView style={styles.stepContainer}>
-        <ThemedText type="subtitle">Step 1: Try it</ThemedText>
-        <ThemedText>
-          Edit <ThemedText type="defaultSemiBold">app/(tabs)/index.tsx</ThemedText> to see changes.
-          Press{" "}
-          <ThemedText type="defaultSemiBold">
-            {Platform.select({
-              ios: "cmd + d",
-              android: "cmd + m",
-              web: "F12",
-            })}
-          </ThemedText>{" "}
-          to open developer tools.
-        </ThemedText>
-      </ThemedView>
-      <ThemedView style={styles.stepContainer}>
-        <Link href="/modal">
-          <Link.Trigger>
-            <ThemedText type="subtitle">Step 2: Explore</ThemedText>
-          </Link.Trigger>
-          <Link.Preview />
-          <Link.Menu>
-            <Link.MenuAction title="Action" icon="cube" onPress={() => alert("Action pressed")} />
-            <Link.MenuAction
-              title="Share"
-              icon="square.and.arrow.up"
-              onPress={() => alert("Share pressed")}
-            />
-            <Link.Menu title="More" icon="ellipsis">
-              <Link.MenuAction
-                title="Delete"
-                icon="trash"
-                destructive
-                onPress={() => alert("Delete pressed")}
-              />
-            </Link.Menu>
-          </Link.Menu>
-        </Link>
+    <ThemedView style={styles.container}>
+      {/* Status Banner */}
+      {!hasApiKey && !settings.offlineMode && (
+        <Pressable
+          style={[styles.banner, { backgroundColor: "#ff9800" }]}
+          onPress={() => router.push("/settings")}
+        >
+          <Text style={styles.bannerText}>
+            ⚠️ Add your OpenAI API key in Settings to get started
+          </Text>
+        </Pressable>
+      )}
 
-        <ThemedText>
-          {`Tap the Explore tab to learn more about what's included in this starter app.`}
-        </ThemedText>
-      </ThemedView>
-      <ThemedView style={styles.stepContainer}>
-        <ThemedText type="subtitle">Step 3: Get a fresh start</ThemedText>
-        <ThemedText>
-          {`When you're ready, run `}
-          <ThemedText type="defaultSemiBold">npm run reset-project</ThemedText> to get a fresh{" "}
-          <ThemedText type="defaultSemiBold">app</ThemedText> directory. This will move the current{" "}
-          <ThemedText type="defaultSemiBold">app</ThemedText> to{" "}
-          <ThemedText type="defaultSemiBold">app-example</ThemedText>.
-        </ThemedText>
-      </ThemedView>
-    </ParallaxScrollView>
+      {/* Main Content */}
+      <View style={styles.content}>
+        {/* Recording Button Area */}
+        <View style={styles.recordArea}>
+          {transcriptionState === "idle" && (
+            <>
+              <Pressable
+                style={[styles.recordButton, { backgroundColor: primaryColor }]}
+                onPress={handleRecord}
+              >
+                <Text style={styles.recordButtonIcon}>🎙️</Text>
+              </Pressable>
+              <ThemedText style={styles.recordHint}>
+                Tap to start recording
+              </ThemedText>
+            </>
+          )}
+
+          {transcriptionState === "recording" && (
+            <>
+              <View style={styles.recordingIndicator}>
+                <View
+                  style={[styles.recordingDot, { backgroundColor: "#ff4444" }]}
+                />
+                <ThemedText style={styles.recordingTime}>
+                  {formatDuration(recording.duration)}
+                </ThemedText>
+              </View>
+              <View style={styles.recordingControls}>
+                <Pressable
+                  style={[styles.controlButton, { backgroundColor: "#ff4444" }]}
+                  onPress={handleStop}
+                >
+                  <Text style={styles.controlButtonText}>⏹️ Stop</Text>
+                </Pressable>
+                <Pressable
+                  style={[
+                    styles.controlButton,
+                    { backgroundColor: isDark ? "#444" : "#ddd" },
+                  ]}
+                  onPress={handleCancel}
+                >
+                  <Text
+                    style={[
+                      styles.controlButtonText,
+                      { color: isDark ? "#fff" : "#333" },
+                    ]}
+                  >
+                    ✕ Cancel
+                  </Text>
+                </Pressable>
+              </View>
+            </>
+          )}
+
+          {transcriptionState === "transcribing" && (
+            <View style={styles.loadingContainer}>
+              <ActivityIndicator size="large" color={primaryColor} />
+              <ThemedText style={styles.loadingText}>
+                Transcribing...
+              </ThemedText>
+            </View>
+          )}
+
+          {transcriptionState === "done" && (
+            <View style={styles.resultContainer}>
+              <ScrollView
+                style={[
+                  styles.resultScroll,
+                  { backgroundColor: isDark ? "#1a1a1a" : "#f5f5f5" },
+                ]}
+              >
+                <ThemedText style={styles.resultText}>{currentText}</ThemedText>
+              </ScrollView>
+              <View style={styles.resultActions}>
+                <Pressable
+                  style={[styles.actionButton, { backgroundColor: primaryColor }]}
+                  onPress={handleCopy}
+                >
+                  <Text style={styles.actionButtonText}>📋 Copy</Text>
+                </Pressable>
+                <Pressable
+                  style={[
+                    styles.actionButton,
+                    { backgroundColor: isDark ? "#444" : "#ddd" },
+                  ]}
+                  onPress={handleDone}
+                >
+                  <Text
+                    style={[
+                      styles.actionButtonText,
+                      { color: isDark ? "#fff" : "#333" },
+                    ]}
+                  >
+                    ✓ Done
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          )}
+        </View>
+
+        {/* Error Display */}
+        {error && (
+          <View style={styles.errorContainer}>
+            <Text style={styles.errorText}>❌ {error}</Text>
+          </View>
+        )}
+
+        {/* Recent History */}
+        {transcriptionState === "idle" && recentHistory.length > 0 && (
+          <View style={styles.historySection}>
+            <ThemedText style={styles.sectionTitle}>Recent</ThemedText>
+            {recentHistory.map((item) => (
+              <Pressable
+                key={item.id}
+                style={[
+                  styles.historyItem,
+                  { backgroundColor: isDark ? "#1a1a1a" : "#f5f5f5" },
+                ]}
+                onPress={() => copyHistoryItem(item.improvedText || item.text)}
+              >
+                <ThemedText style={styles.historyText} numberOfLines={2}>
+                  {item.improvedText || item.text}
+                </ThemedText>
+                <Text style={styles.historyMeta}>
+                  {formatTimestamp(item.createdAt)} • {item.model}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        )}
+      </View>
+    </ThemedView>
   );
 }
 
 const styles = StyleSheet.create({
-  titleContainer: {
+  container: {
+    flex: 1,
+  },
+  banner: {
+    padding: 12,
+    alignItems: "center",
+  },
+  bannerText: {
+    color: "#fff",
+    fontWeight: "600",
+  },
+  content: {
+    flex: 1,
+    padding: 20,
+  },
+  recordArea: {
+    flex: 1,
+    justifyContent: "center",
+    alignItems: "center",
+    minHeight: 250,
+  },
+  recordButton: {
+    width: 120,
+    height: 120,
+    borderRadius: 60,
+    justifyContent: "center",
+    alignItems: "center",
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.3,
+    shadowRadius: 8,
+    elevation: 8,
+  },
+  recordButtonIcon: {
+    fontSize: 48,
+  },
+  recordHint: {
+    marginTop: 16,
+    fontSize: 16,
+    opacity: 0.7,
+  },
+  recordingIndicator: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    marginBottom: 24,
   },
-  stepContainer: {
-    gap: 8,
-    marginBottom: 8,
+  recordingDot: {
+    width: 12,
+    height: 12,
+    borderRadius: 6,
+    marginRight: 8,
   },
-  reactLogo: {
-    height: 178,
-    width: 290,
-    bottom: 0,
-    left: 0,
-    position: "absolute",
+  recordingTime: {
+    fontSize: 32,
+    fontWeight: "bold",
+    fontVariant: ["tabular-nums"],
   },
-  authContainer: {
-    marginBottom: 16,
-    padding: 16,
-    borderRadius: 8,
-    backgroundColor: "rgba(0, 0, 0, 0.05)",
+  recordingControls: {
+    flexDirection: "row",
+    gap: 16,
   },
-  userInfo: {
-    gap: 8,
-    alignItems: "center",
-  },
-  loginButton: {
-    backgroundColor: "#007AFF",
-    paddingVertical: 12,
+  controlButton: {
     paddingHorizontal: 24,
-    borderRadius: 8,
-    alignItems: "center",
-    justifyContent: "center",
-    minHeight: 44,
+    paddingVertical: 12,
+    borderRadius: 24,
   },
-  loginButtonDisabled: {
-    opacity: 0.6,
-  },
-  loginText: {
+  controlButtonText: {
     color: "#fff",
     fontSize: 16,
     fontWeight: "600",
   },
-  logoutButton: {
-    marginTop: 8,
-    paddingVertical: 8,
-    paddingHorizontal: 16,
-    borderRadius: 6,
-    backgroundColor: "rgba(255, 59, 48, 0.1)",
+  loadingContainer: {
+    alignItems: "center",
   },
-  logoutText: {
-    color: "#FF3B30",
+  loadingText: {
+    marginTop: 16,
+    fontSize: 16,
+  },
+  resultContainer: {
+    width: "100%",
+    maxHeight: 300,
+  },
+  resultScroll: {
+    borderRadius: 12,
+    padding: 16,
+    maxHeight: 200,
+  },
+  resultText: {
+    fontSize: 16,
+    lineHeight: 24,
+  },
+  resultActions: {
+    flexDirection: "row",
+    justifyContent: "center",
+    gap: 16,
+    marginTop: 16,
+  },
+  actionButton: {
+    paddingHorizontal: 24,
+    paddingVertical: 12,
+    borderRadius: 24,
+  },
+  actionButtonText: {
+    color: "#fff",
+    fontSize: 16,
+    fontWeight: "600",
+  },
+  errorContainer: {
+    backgroundColor: "#ffebee",
+    padding: 12,
+    borderRadius: 8,
+    marginTop: 16,
+  },
+  errorText: {
+    color: "#c62828",
+    textAlign: "center",
+  },
+  historySection: {
+    marginTop: 24,
+  },
+  sectionTitle: {
+    fontSize: 18,
+    fontWeight: "bold",
+    marginBottom: 12,
+  },
+  historyItem: {
+    padding: 12,
+    borderRadius: 8,
+    marginBottom: 8,
+  },
+  historyText: {
     fontSize: 14,
-    fontWeight: "500",
+    marginBottom: 4,
+  },
+  historyMeta: {
+    fontSize: 12,
+    color: "#888",
   },
 });
